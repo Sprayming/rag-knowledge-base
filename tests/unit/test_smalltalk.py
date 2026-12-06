@@ -26,11 +26,12 @@ def test_empty_not_hit():
     assert not _is_smalltalk("   ")
 
 
-def test_prompt_is_internal_kb_persona():
+def test_prompt_is_training_agent_persona():
     prompt = _build_prompt("[1] 网约车运营规范 第1页\n司机不得拒载", "", [], "司机可以拒载吗")
-    assert "企业内部知识库" in prompt
+    assert "客服/运营培训 Agent" in prompt
     assert "法律专家" not in prompt
     assert "资料中没有相关内容" in prompt
+    assert "不要编造经营数字" in prompt
 
 
 def test_prompt_handles_empty_context():

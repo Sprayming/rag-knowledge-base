@@ -40,7 +40,10 @@ _lock = threading.Lock()  # 保护写操作，避免多 worker 并发写冲突
 def _conn():
     """获取一个线程安全的 SQLite 连接（每次新建，避免跨线程共享连接）。"""
     _DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    return sqlite3.connect(str(_DB_PATH), timeout=5)
+    conn = sqlite3.connect(str(_DB_PATH), timeout=5)
+    # 按列名取数：旧库 ALTER 后的列顺序与新建库不同，位置索引会错位。
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def init_db():
@@ -61,9 +64,20 @@ def init_db():
                     cached INTEGER DEFAULT 0,
                     success INTEGER DEFAULT 1,
                     feedback INTEGER,
+                    prompt_tokens INTEGER DEFAULT 0,
+                    completion_tokens INTEGER DEFAULT 0,
+                    trace_json TEXT DEFAULT '{}',
                     created_at TEXT NOT NULL
                 )
             """)
+            # 旧库迁移：补节点级 span 与分项 token 列。
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(query_traces)")}
+            if "trace_json" not in columns:
+                conn.execute("ALTER TABLE query_traces ADD COLUMN trace_json TEXT DEFAULT '{}'")
+            if "prompt_tokens" not in columns:
+                conn.execute("ALTER TABLE query_traces ADD COLUMN prompt_tokens INTEGER DEFAULT 0")
+            if "completion_tokens" not in columns:
+                conn.execute("ALTER TABLE query_traces ADD COLUMN completion_tokens INTEGER DEFAULT 0")
             conn.commit()
         finally:
             conn.close()
@@ -79,6 +93,9 @@ def save_query_trace(
     provider: str = "",
     cached: bool = False,
     success: bool = True,
+    trace_json: dict | None = None,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
 ):
     """
     落库一次问答的完整 trace。
@@ -93,6 +110,7 @@ def save_query_trace(
         provider (str): 实际命中的 LLM 供应商名（用于 fallback 归因）。
         cached (bool): 是否命中缓存（命中缓存的问答不进入此后处理，故通常 False）。
         success (bool): 是否成功生成（异常路径不调用本函数，故通常 True）。
+        trace_json (dict): TraceContext.to_dict() 的阶段 span 明细，供节点级评测回放。
 
     返回:
         int: 新插入记录的自增 id；失败返回 -1。
@@ -103,6 +121,12 @@ def save_query_trace(
             citations_json = json.dumps(citations, ensure_ascii=False)[:2000]
         except Exception:
             citations_json = ""
+    spans_json = "{}"
+    if trace_json:
+        try:
+            spans_json = json.dumps(trace_json, ensure_ascii=False)[:8000]
+        except Exception:
+            spans_json = "{}"
     with _lock:
         conn = _conn()
         try:
@@ -110,8 +134,9 @@ def save_query_trace(
                 """
                 INSERT INTO query_traces
                 (tenant_id, query, answer, citations, duration_ms, token_usage,
-                 provider, cached, success, feedback, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                 provider, cached, success, feedback, prompt_tokens, completion_tokens,
+                 trace_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
                 """,
                 (
                     tenant_id,
@@ -123,6 +148,9 @@ def save_query_trace(
                     provider or "",
                     1 if cached else 0,
                     1 if success else 0,
+                    int(prompt_tokens or 0),
+                    int(completion_tokens or 0),
+                    spans_json,
                     time.strftime("%Y-%m-%d %H:%M:%S"),
                 ),
             )
@@ -247,10 +275,8 @@ def export_json(path: str = None, tenant_id: str = None):
 
 
 def _row_to_dict(row):
-    """把 SQLite 行转成字典（列名来自建表语句）。"""
-    cols = ["id", "tenant_id", "query", "answer", "citations", "duration_ms",
-            "token_usage", "provider", "cached", "success", "feedback", "created_at"]
-    d = dict(zip(cols, row))
+    """把 SQLite 行转成字典（按真实列名，兼容旧库 ALTER 后的列顺序）。"""
+    d = dict(row)
     if d.get("citations"):
         try:
             d["citations"] = json.loads(d["citations"])

@@ -237,6 +237,7 @@ body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Mi
       <ul id="doc-list"></ul>
       <button class="sidebar-btn" onclick="showCategoryManager()" style="font-size:0.7rem; margin-top:0.5rem;">管理分类</button>
     </div>
+    <button class="sidebar-btn" onclick="showTraining()">培训演练</button>
     <button class="sidebar-btn" onclick="clearHistory()">清除历史</button>
     <button class="sidebar-btn" id="admin-btn" style="display:none" onclick="showAdminPanel()">管理后台</button>
     <button class="sidebar-btn" id="eval-btn" style="display:none" onclick="showEvalDashboard()">回答质量看板</button>
@@ -244,18 +245,41 @@ body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Mi
     <button class="sidebar-btn" onclick="doLogout()">退出登录</button>
   </aside>
   <div id="chat-main">
-    <div class="chat-header">知识库问答</div>
+    <div class="chat-header">客服 / 运营培训 Agent</div>
     <div id="chat-messages">
       <div class="empty-state" id="empty-state">
         <div class="icon">&#x1f4dc;</div>
-        <h3>开始问答</h3>
-        <p>多租户智能文档问答系统</p>
+        <h3>制度问答 · 经营问数 · 培训演练</h3>
+        <p>制度结论带引用，经营数字来自数据中台</p>
+        <div style="margin-top:1rem; display:flex; gap:0.5rem; flex-wrap:wrap; justify-content:center;">
+          <button class="sidebar-btn" onclick="fillQuestion('2026 年 9 月成交额')">9 月成交额</button>
+          <button class="sidebar-btn" onclick="fillQuestion('取消率口径')">取消率口径</button>
+          <button class="sidebar-btn" onclick="showTraining()">培训出题与点评</button>
+        </div>
       </div>
     </div>
     <div class="input-area">
       <input type="text" id="chat-input" placeholder="输入你的问题…" onkeydown="if(event.key==='Enter')sendMessage()">
       <button id="send-btn" onclick="sendMessage()">发送</button>
     </div>
+  </div>
+</div>
+
+<!-- 培训演练：出题与点评 -->
+<div id="training-modal" style="display:none; position:fixed; inset:0; background:rgba(17,24,39,0.45); z-index:1000; padding:2rem;">
+  <div style="background:#fff; color:#1f2937; border-radius:8px; width:720px; max-width:95vw; max-height:85vh; margin:3% auto; padding:1.5rem; overflow-y:auto;">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+      <h3 style="margin:0;">客服 / 运营培训演练</h3>
+      <button onclick="closeTraining()" style="border:none; background:#f3f4f6; padding:0.4rem 0.8rem; cursor:pointer;">关闭</button>
+    </div>
+    <div style="display:flex; gap:0.5rem; margin:1rem 0; flex-wrap:wrap;">
+      <select id="training-role"><option>客服</option><option>运营</option></select>
+      <input id="training-topic" value="取消率" placeholder="主题，如 取消率 / 卖卡收入" style="flex:1; min-width:180px; padding:0.45rem;">
+      <input id="training-period" value="2026 年 9 月" placeholder="数据区间" style="width:150px; padding:0.45rem;">
+      <button onclick="createTrainingQuiz()" style="background:#2563eb; color:#fff; border:none; border-radius:4px; padding:0.45rem 1rem; cursor:pointer;">出题</button>
+    </div>
+    <div id="training-questions"></div>
+    <div id="training-result" style="white-space:pre-wrap; margin-top:1rem;"></div>
   </div>
 </div>
 
@@ -1060,13 +1084,103 @@ async function loadDocuments() {
   } catch(e) {}
 }
 
+function escapeHtml(text) {
+  return String(text == null ? "" : text).replace(/[&<>"']/g, function(ch) {
+    return {"&":"&amp;", "<":"&lt;", ">":"&gt;", "\"":"&quot;", "'":"&#39;"}[ch];
+  });
+}
+function inlineMarkup(text) {
+  return escapeHtml(text).replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>").replace(/`([^`]+)`/g, "<code>$1</code>");
+}
+function renderMessage(content) {
+  var lines = String(content || "").split("\n");
+  var html = "", inTable = false, header = true;
+  lines.forEach(function(line) {
+    if (/^\s*\|.*\|\s*$/.test(line)) {
+      if (/^\s*\|[\s:|-]+\|\s*$/.test(line)) return;
+      if (!inTable) { html += '<table style="border-collapse:collapse;margin:0.5rem 0;font-size:0.85rem;"><tbody>'; inTable = true; header = true; }
+      var tag = header ? "th" : "td";
+      var cells = line.trim().slice(1, -1).split("|");
+      html += "<tr>" + cells.map(function(cell) {
+        return "<" + tag + ' style="border:1px solid #d1d5db;padding:0.3rem 0.55rem;text-align:left;">' + inlineMarkup(cell.trim()) + "</" + tag + ">";
+      }).join("") + "</tr>";
+      header = false;
+    } else {
+      if (inTable) { html += "</tbody></table>"; inTable = false; }
+      html += '<div style="margin:0.18rem 0;">' + (line ? inlineMarkup(line) : "&nbsp;") + "</div>";
+    }
+  });
+  if (inTable) html += "</tbody></table>";
+  return html;
+}
+function fillQuestion(text) {
+  document.getElementById("chat-input").value = text;
+  document.getElementById("chat-input").focus();
+}
+
+var trainingQuiz = null;
+function showTraining() { document.getElementById("training-modal").style.display = "block"; }
+function closeTraining() { document.getElementById("training-modal").style.display = "none"; }
+async function createTrainingQuiz() {
+  var role = document.getElementById("training-role").value;
+  var topic = document.getElementById("training-topic").value.trim();
+  var period = document.getElementById("training-period").value.trim();
+  var result = document.getElementById("training-result");
+  result.textContent = "正在出题…";
+  try {
+    var resp = await fetch(API + "/api/training/quiz", {
+      method: "POST", headers: {"Content-Type":"application/json", "Authorization":"Bearer " + token},
+      body: JSON.stringify({role:role, topic:topic, period:period, count:1})
+    });
+    var data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "出题失败");
+    trainingQuiz = data;
+    var box = document.getElementById("training-questions");
+    box.innerHTML = "";
+    data.questions.forEach(function(q, idx) {
+      var item = document.createElement("div");
+      item.style.cssText = "border:1px solid #e5e7eb;border-radius:6px;padding:0.8rem;margin-bottom:0.7rem;";
+      item.innerHTML = '<div style="font-weight:600;margin-bottom:0.5rem;">' + inlineMarkup(q.stem) + '</div>' +
+        '<textarea class="training-answer" rows="4" style="width:100%;box-sizing:border-box;padding:0.5rem;" placeholder="输入你的答案"></textarea>';
+      box.appendChild(item);
+    });
+    var submit = document.createElement("button");
+    submit.textContent = "提交点评";
+    submit.style.cssText = "background:#2563eb;color:#fff;border:none;border-radius:4px;padding:0.45rem 1rem;cursor:pointer;";
+    submit.onclick = submitTrainingReview;
+    box.appendChild(submit);
+    result.textContent = "题目已生成，参考答案不会下发；提交后按评分点反馈。";
+  } catch (e) { result.textContent = e.message; }
+}
+async function submitTrainingReview() {
+  if (!trainingQuiz) return;
+  var answers = Array.from(document.querySelectorAll(".training-answer")).map(function(el) { return el.value.trim(); });
+  var result = document.getElementById("training-result");
+  result.textContent = "正在点评…";
+  try {
+    var resp = await fetch(API + "/api/training/review", {
+      method: "POST", headers: {"Content-Type":"application/json", "Authorization":"Bearer " + token},
+      body: JSON.stringify({quiz_id:trainingQuiz.quiz_id, answers:answers})
+    });
+    var data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "点评失败");
+    result.innerHTML = "<strong>总分：" + data.score + "</strong>" + data.reviews.map(function(r) {
+      return '<div style="border-top:1px solid #e5e7eb;margin-top:0.7rem;padding-top:0.7rem;">' +
+        "<div>得分：" + r.score + "</div><div>优点：" + inlineMarkup((r.strengths || []).join("；")) + "</div>" +
+        "<div>待改进：" + inlineMarkup((r.improvements || []).join("；")) + "</div>" +
+        "<div>建议答案：" + inlineMarkup(r.model_answer) + "</div>" +
+        (r.note ? '<div style="color:#92400e;">' + inlineMarkup(r.note) + "</div>" : "") + "</div>";
+    }).join("");
+  } catch (e) { result.textContent = e.message; }
+}
+
 function addMessage(role, content, citations, tokens) {
   var container = document.getElementById("chat-messages");
   var empty = document.getElementById("empty-state");
   if (empty) empty.style.display = "none";
   var div = document.createElement("div");
   div.className = "message " + role;
-  div.textContent = content;
+  div.innerHTML = renderMessage(content);
   container.appendChild(div);
   if (citations && citations.length && role === "assistant") {
     var toggle = document.createElement("div");

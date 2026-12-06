@@ -22,6 +22,7 @@ from app.api.ab_testing import router as ab_testing_router
 from app.api.webhook import router as webhook_router
 from app.api.eval import router as eval_router
 from app.api.wiki import router as wiki_router
+from app.api.training import router as training_router
 from app.observability.monitoring import router as monitoring_router
 
 def setup_routes(app: FastAPI):
@@ -43,6 +44,7 @@ def setup_routes(app: FastAPI):
     app.include_router(webhook_router)
     app.include_router(eval_router)
     app.include_router(wiki_router)
+    app.include_router(training_router)
     app.include_router(monitoring_router)
 
 def setup_static_files(app: FastAPI):

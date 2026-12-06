@@ -57,6 +57,7 @@ from fastapi import Request
 from app.core.limiter import limiter
 from app.llm.client import complete_chat, stream_chat, LLMHardError, LLMAllFailed
 from app.tasks.task_store import get_active_task_for_tenant, has_failed_task_for_tenant
+from app.services.data_qa import answer_message as answer_data_question
 
 # 初始化结构化日志记录器，标识为 "chat" 模块
 _log = StructuredLogger("chat")
@@ -355,11 +356,23 @@ async def chat(request: Request, req: ChatRequest, user: dict = Depends(require_
     """
     # 记忆按「用户 + 会话」隔离，避免同一租户下不同会话互相污染
     session_key = f"{user.get('username') or ''}:{req.conversation_id or ''}"
-    # 初始化管道和链路追踪
-    pipeline = _build_pipeline(user["tenant_id"], session_key)
     trace = TraceContext()
     trace.begin_span("total")
     trace.set_input(req.message)
+
+    # 经营问数优先于 RAG 管道与向量库门槛：即使租户没有上传 PDF，也能查中台指标。
+    # 未命中时 answer_data_question 返回 None，原 Wiki/RAG 链路保持不变。
+    data_result = await answer_data_question(req.message)
+    if data_result is not None:
+        if req.stream:
+            return _create_streaming_response(
+                data_result["answer"], data_result.get("citations"),
+                {"context_mode": "metrics", "data": data_result.get("data")},
+            )
+        return JSONResponse(data_result)
+
+    # 初始化管道和链路追踪
+    pipeline = _build_pipeline(user["tenant_id"], session_key)
 
     if not pipeline:
         return _handle_vector_store_error(user["tenant_id"])
@@ -394,14 +407,22 @@ async def chat(request: Request, req: ChatRequest, user: dict = Depends(require_
 
         # 寒暄/致谢不触发改写与检索:直接返回简短问候，避免拿无关片段硬答并罗列引用
         if _is_smalltalk(req.message):
-            msg = ("您好，我是企业内部知识库助手，可咨询公司制度、客服流程与赔付规则，"
-                   "我会基于已审定的资料解答。")
+            msg = ("您好，我是客服/运营培训 Agent，可解答公司制度、客服流程与赔付规则，"
+                   "查询中台经营指标，也可以围绕制度与真实数据进行培训演练。")
             if req.stream:
                 return _create_streaming_response(msg)
             return JSONResponse({"answer": msg, "citations": [], "context_mode": "smalltalk"})
 
         # 处理查询重写(内部用同步 requests 调 LLM,最长阻塞 10s,丢线程池释放事件循环)
-        query = await asyncio.to_thread(_process_query, req.message, pipeline.qr)
+        # 节点级 trace：query_rewrite 阶段耗时与异常会随 trace_json 落盘。
+        trace.begin_span("query_rewrite")
+        try:
+            query = await asyncio.to_thread(_process_query, req.message, pipeline.qr)
+        except Exception as rewrite_error:
+            trace.set_error(str(rewrite_error))
+            raise
+        finally:
+            trace.end_span()
 
         # 检查缓存中是否已有结果(同步文件 IO + 语义缓存,丢线程池)
         cached_result = await asyncio.to_thread(
@@ -413,9 +434,17 @@ async def chat(request: Request, req: ChatRequest, user: dict = Depends(require_
             return cached_result
 
         # 获取 RAG 上下文(检索 + 重排 + 构建Prompt,CPU 密集,丢线程池并在推理锁内串行)
-        context = await asyncio.to_thread(
-            _retrieve_context, query, pipeline, req.message, req.history, user["tenant_id"]
-        )
+        # 节点级 trace：retrieve 阶段耗时与异常会随 trace_json 落盘。
+        trace.begin_span("retrieve")
+        try:
+            context = await asyncio.to_thread(
+                _retrieve_context, query, pipeline, req.message, req.history, user["tenant_id"]
+            )
+        except Exception as retrieve_error:
+            trace.set_error(str(retrieve_error))
+            raise
+        finally:
+            trace.end_span()
     
     # 根据前端请求选择流式或非流式响应处理
     if req.stream:
@@ -560,24 +589,20 @@ def _fmt_cached(content, is_stream, citations=None):
         return _create_streaming_response(content, citations)
     return JSONResponse(content={"answer": content, "citations": citations or [], "token_usage": 0})
 
-def _create_streaming_response(content, citations=None):
+def _create_streaming_response(content, citations=None, extra=None):
     """
     将已有的完整文本内容包装为 SSE 流式响应格式。
     
     主要用于缓存命中时，将非流式的缓存数据转换为前端期望的流式事件格式。
-    
-    参数:
-        content (str): 需要发送的完整文本内容。
-        citations (list, optional): 该答案的引用列表，缓存命中时一并回放。
-        
-    返回:
-        StreamingResponse: 模拟的流式响应对象。
+    extra 可携带数据问答的结构化结果，统一放在 done 事件中，保持 token 事件不变。
     """
     async def stream_generator():
         # 先发送内容 token 事件
-        yield f"data: {json.dumps({'type': 'token', 'content': content})}\n\n"
+        yield f"data: {json.dumps({'type': 'token', 'content': content}, ensure_ascii=False)}\n\n"
         # 发送结束 done 事件
-        yield f"data: {json.dumps({'type': 'done', 'citations': citations or [], 'token_usage': 0})}\n\n"
+        done = {'type': 'done', 'citations': citations or [], 'token_usage': 0}
+        done.update(extra or {})
+        yield f"data: {json.dumps(done, ensure_ascii=False)}\n\n"
     return StreamingResponse(stream_generator(), media_type="text/event-stream")
 
 def _get_context(query, pipeline, message, history, tenant_id=None):
@@ -728,8 +753,8 @@ def _build_prompt(context, mem_ctx, history, query):
     for m in (history or [])[-4:]:
         history_text += f"{m.get('role', 'user')}: {m.get('content', '')[:200]} " + chr(10)
     
-    # 定义企业内部知识库助手的系统提示模板
-    PROMPT_TEMPLATE = """你是企业内部知识库的问答助手，服务对象是公司客服与工作人员。回答必须基于下方参考文本。
+    # 客服/运营培训 Agent：制度与流程仍以审定资料为准，经营数字只来自数据问答链路
+    PROMPT_TEMPLATE = """你是客服/运营培训 Agent，服务对象是公司客服、运营与培训人员。回答必须基于下方参考文本。
 
     参考文本:
     {context}
@@ -746,7 +771,9 @@ def _build_prompt(context, mem_ctx, history, query):
     1. 只使用与问题直接相关的片段，用 [N] 标注来源；与问题无关的片段不要引用。
     2. 参考文本不包含答案时，明确说明「资料中没有相关内容」，不要编造制度、金额、流程或法条结论。
     3. 参考文本为空时，直接告知无相关资料，并建议补充资料或请示主管。
-    4. 用户问「某份文件里有没有某项规定」时，先依据参考文本给出该规定的内容与出处
+    4. 解释客服话术时，先给合规结论，再给可直接使用的话术；解释运营指标时说明分子、分母和适用边界。
+    5. 不要编造经营数字；需要真实数据时提示用户改用「时间 + 指标 + 城市/品牌」的问数方式。
+    6. 用户问「某份文件里有没有某项规定」时，先依据参考文本给出该规定的内容与出处
        (文件名与页码)，不要因为文件名不完全吻合就回答「没有相关内容」。"""
     
     # 填充模板并返回
@@ -776,10 +803,15 @@ async def _handle_streaming_response(context, req, pipeline, trace, user, record
     async def generate():
         full_answer = ""
         provider = ""  # 实际命中的 LLM 供应商(供 trace 落库做 fallback 归因)
+        usage_prompt = 0
+        usage_completion = 0
+        usage_total = 0
         start_time = time.time()
         last_yield_time = time.time()
         client = None
         resp = None
+        # 节点级 trace：generate 阶段耗时与异常会随 trace_json 落盘。
+        trace.begin_span("generate")
         
         try:
             # 通过统一 LLM 客户端打开流式连接(主供应商限流/5xx 时自动故障转移)
@@ -812,7 +844,12 @@ async def _handle_streaming_response(context, req, pipeline, trace, user, record
 
                     try:
                         chunk = json.loads(data_str)
-                        # 部分供应商会在末尾发送 choices 为空的 usage chunk，直接跳过
+                        # 末尾 usage chunk（choices 为空）需要先采集 token，再跳过。
+                        usage = chunk.get("usage")
+                        if isinstance(usage, dict):
+                            usage_prompt = int(usage.get("prompt_tokens") or 0)
+                            usage_completion = int(usage.get("completion_tokens") or 0)
+                            usage_total = int(usage.get("total_tokens") or (usage_prompt + usage_completion))
                         choices = chunk.get("choices") or []
                         if not choices:
                             continue
@@ -844,18 +881,24 @@ async def _handle_streaming_response(context, req, pipeline, trace, user, record
                     await client.aclose()
                 except Exception:  # noqa: BLE001
                     pass
+            trace.set_tokens(usage_total)
+            trace.end_span()
         
-        # 流结束后的后处理:更新缓存和记忆系统,并落库 trace(含耗时与供应商)
+        # 流结束后的后处理:更新缓存和记忆系统,并落库 trace(含耗时、token 与供应商)
         await _handle_post_processing(
             req.message, full_answer, pipeline,
             tenant_id=user["tenant_id"],
             duration_ms=round((time.time() - start_time) * 1000, 1),
             provider=provider,
+            trace=trace,
+            token_usage=usage_total,
+            prompt_tokens=usage_prompt,
+            completion_tokens=usage_completion,
         )
         
         # 获取引用列表并发送结束信号
         citations = _get_citations(pipeline.ct)
-        yield f"data: {json.dumps({'type': 'done', 'citations': citations, 'token_usage': 0})}\n\n"
+        yield f"data: {json.dumps({'type': 'done', 'citations': citations, 'token_usage': usage_total})}\n\n"
         
         # 记录监控指标
         record_query(
@@ -919,7 +962,9 @@ async def _handle_non_streaming_response(context, req, pipeline, trace, user):
 
     return JSONResponse(content={"answer": answer, "citations": citations, "token_usage": token_usage})
 
-async def _handle_post_processing(message, answer, pipeline, tenant_id="", duration_ms=0.0, provider="", cached=False, success=True):
+async def _handle_post_processing(message, answer, pipeline, tenant_id="", duration_ms=0.0,
+                                  provider="", cached=False, success=True, trace=None,
+                                  token_usage=0, prompt_tokens=0, completion_tokens=0):
     """
     请求结束后的统一后处理逻辑:更新缓存、记忆系统,并落库问答 trace。
 
@@ -965,10 +1010,12 @@ async def _handle_post_processing(message, answer, pipeline, tenant_id="", durat
 
     # 4. 落库问答 trace(轻量自进化闭环-经验捕获层):沉淀 query/answer/引用/耗时/供应商,
     #    供后续失败归因与评测回归使用。SQLite 写是同步 IO,丢线程池避免阻塞事件循环。
+    trace_payload = trace.to_dict() if hasattr(trace, "to_dict") else None
     await asyncio.to_thread(
         save_query_trace,
         tenant_id, message, answer, citations,
-        duration_ms, 0, provider, cached, success,
+        duration_ms, token_usage, provider, cached, success, trace_payload,
+        prompt_tokens, completion_tokens,
     )
 
 def _get_citations(context_tracker):

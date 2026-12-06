@@ -96,6 +96,7 @@ async def stream_chat(messages: list, temperature: float = 0.1, max_tokens: int 
                     "model": prov["model"],
                     "messages": messages,
                     "stream": True,
+                    "stream_options": {"include_usage": True},
                     "temperature": temperature,
                     "max_tokens": max_tokens,
                 },

@@ -21,6 +21,25 @@
 | 成本与稳定性 | Redis 语义缓存、限流、LLM 多供应商 fallback、Token 预算上限 |
 | 全链路追踪 | 每步耗时、Token 统计、检索命中与降级原因可回放 |
 
+## 客服 / 运营培训 Agent
+
+在原有制度问答之上，新增两类能力：
+
+- **经营问数**：在 `/api/chat` 中直接输入「2026 年 9 月成交额」「临沂 9 月 GMV」「8 到 10 月按月成交额」「取消率口径」。系统只调用数据中台已登记指标，返回答案、表格、统计区间和口径；没有上传 PDF 也能使用。
+- **培训演练**：`POST /api/training/quiz` 围绕制度与真实数据出题，`POST /api/training/review` 按评分点给出分数、优点、缺口与建议话术。参考答案只保存在服务端 TTL 缓存中，不下发前端。
+
+数据中台配置：
+
+```bash
+METRICS_API_BASE_URL=http://127.0.0.1:8090
+METRICS_API_TIMEOUT=5
+DATA_QA_BUSINESS_DATE=2026-10-08  # 中台不可用时的业务日期回退值
+DATA_QA_ENABLED=true
+TRAINING_ENABLED=true
+```
+
+指标服务启动方式见 `ride-data-platform`。RAG 不直连业务库、不生成自由 SQL；指标服务不可用时明确报错，不用检索片段编数字。
+
 ## 技术栈
 
 `Python` `FastAPI` `ChromaDB` `Redis` `SQLite` `BGE-M3` `BM25` `SPLADE` `RRF` `Cross-Encoder` `PaddleOCR 3.7` `PyMuPDF` `RAGAS` `SSE` `Docker Compose`

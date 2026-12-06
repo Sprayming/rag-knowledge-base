@@ -143,6 +143,18 @@ UPLOAD_DIR = os.getenv("UPLOAD_DIR", "./uploads")
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
 # ========================================
+# 数据中台与培训 Agent 配置
+# ========================================
+# 已登记指标的唯一查询入口；RAG 不直接连接业务库，也不自行生成 SQL
+METRICS_API_BASE_URL = os.getenv("METRICS_API_BASE_URL", "http://127.0.0.1:8090").rstrip("/")
+METRICS_API_TIMEOUT = float(os.getenv("METRICS_API_TIMEOUT", "5"))
+# 中台不可用时用于解析“本月/最近 7 天”等业务相对日期
+DATA_QA_BUSINESS_DATE = os.getenv("DATA_QA_BUSINESS_DATE", "2026-10-08")
+DATA_QA_ENABLED = os.getenv("DATA_QA_ENABLED", "true").lower() == "true"
+TRAINING_ENABLED = os.getenv("TRAINING_ENABLED", "true").lower() == "true"
+TRAINING_QUIZ_TTL_SECONDS = int(os.getenv("TRAINING_QUIZ_TTL_SECONDS", "7200"))
+
+# ========================================
 # JWT 安全配置
 # ========================================
 # JWT 签名密钥:用于生成和验证用户登录 Token
